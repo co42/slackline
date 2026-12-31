@@ -1,3 +1,4 @@
+use crate::attachments::{Attachment, HistoryMessage};
 use crate::client::Client;
 use crate::error::Result;
 use crate::output::{HumanReadable, Output};
@@ -11,7 +12,25 @@ pub struct ReplyInfo {
     pub ts: String,
     pub user: Option<String>,
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub timestamp: Option<DateTime<Utc>>,
+}
+
+impl From<HistoryMessage> for ReplyInfo {
+    fn from(m: HistoryMessage) -> Self {
+        let attachments = m.attachments.unwrap_or_default();
+        let m = m.message;
+        let ts_float: f64 = m.origin.ts.0.parse().unwrap_or(0.0);
+
+        Self {
+            ts: m.origin.ts.0,
+            user: m.sender.user.map(|u| u.0),
+            text: m.content.text.unwrap_or_default(),
+            attachments,
+            timestamp: DateTime::from_timestamp(ts_float as i64, 0),
+        }
+    }
 }
 
 impl HumanReadable for ReplyInfo {
@@ -24,7 +43,10 @@ impl HumanReadable for ReplyInfo {
         let user = self.user.as_deref().unwrap_or("unknown");
 
         println!("{} {}:", time.dimmed(), user.green());
-        println!("  {}", self.text);
+        println!(
+            "  {}",
+            Attachment::message_body(&self.text, &self.attachments)
+        );
         println!();
     }
 }
@@ -84,22 +106,10 @@ pub async fn replies(
     let request =
         SlackApiConversationsRepliesRequest::new(channel_id, ts).with_limit(limit.unwrap_or(100));
 
-    let response = session.conversations_replies(&request).await?;
-
-    let replies: Vec<ReplyInfo> = response
-        .messages
+    let replies: Vec<ReplyInfo> = HistoryMessage::replies(&session, &request)
+        .await?
         .into_iter()
-        .map(|m| {
-            let ts_float: f64 = m.origin.ts.0.parse().unwrap_or(0.0);
-            let timestamp = DateTime::from_timestamp(ts_float as i64, 0);
-
-            ReplyInfo {
-                ts: m.origin.ts.0,
-                user: m.sender.user.map(|u| u.0),
-                text: m.content.text.unwrap_or_default(),
-                timestamp,
-            }
-        })
+        .map(ReplyInfo::from)
         .collect();
 
     output.print_list(&replies, &format!("Thread replies in {}", channel));

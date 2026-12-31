@@ -1,3 +1,4 @@
+use crate::attachments::Attachment;
 use crate::client::Client;
 use crate::error::{Result, SlackCliError};
 use crate::output::{HumanReadable, Output};
@@ -22,6 +23,7 @@ struct SearchMessages {
 struct SearchMatch {
     ts: String,
     text: String,
+    attachments: Option<Vec<Attachment>>,
     user: Option<String>,
     username: Option<String>,
     channel: SearchChannel,
@@ -38,6 +40,8 @@ struct SearchChannel {
 pub struct SearchResult {
     pub ts: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub user: Option<String>,
     pub username: Option<String>,
     pub channel_id: String,
@@ -63,11 +67,11 @@ impl HumanReadable for SearchResult {
 
         println!("{} {} in #{}:", time.dimmed(), user.green(), channel.cyan());
         // Truncate long messages
-        let text = if self.text.len() > 200 {
-            format!("{}...", &self.text[..self.text.floor_char_boundary(200)])
-        } else {
-            self.text.clone()
-        };
+        let mut text = Attachment::message_body(&self.text, &self.attachments);
+        if text.len() > 200 {
+            text.truncate(text.floor_char_boundary(200));
+            text.push_str("...");
+        }
         println!("  {}", text);
         println!("  {}", self.permalink.dimmed());
         println!();
@@ -152,6 +156,7 @@ pub async fn messages(
             SearchResult {
                 ts: m.ts,
                 text: m.text,
+                attachments: m.attachments.unwrap_or_default(),
                 user: m.user,
                 username: m.username,
                 channel_id: m.channel.id,
@@ -197,5 +202,26 @@ mod tests {
         assert_eq!(page_count(Some(101)), MAX_COUNT);
         assert_eq!(page_count(Some(200)), MAX_COUNT);
         assert_eq!(page_count(Some(u16::MAX)), MAX_COUNT);
+    }
+
+    #[test]
+    fn search_match_keeps_attachments() {
+        let found: SearchMatch = serde_json::from_str(
+            r#"{
+                "ts": "1786101111.549469",
+                "text": "",
+                "channel": {"id": "C000000001", "name": "alerts"},
+                "permalink": "https://example.slack.com/archives/C000000001/p1786101111549469",
+                "attachments": [{"title": "Disk almost full", "title_link": "https://alerts.example.com/disk"}]
+            }"#,
+        )
+        .unwrap();
+
+        let attachments = found.attachments.unwrap();
+        assert_eq!(attachments[0].title.as_deref(), Some("Disk almost full"));
+        assert_eq!(
+            attachments[0].title_link.as_deref(),
+            Some("https://alerts.example.com/disk")
+        );
     }
 }
