@@ -1,9 +1,9 @@
+use crate::attachments::HistoryMessage;
 use crate::client::Client;
 use crate::commands::channels::{MessageInfo, enrich_messages};
 use crate::error::Result;
 use crate::output::{HumanReadable, Output};
 use crate::timeparse::parse_time_expr;
-use chrono::DateTime;
 use colored::Colorize;
 use serde::Serialize;
 use slack_morphism::prelude::*;
@@ -99,27 +99,10 @@ pub async fn history(
         request = request.with_latest(SlackTs::new(ts));
     }
 
-    let response = session.conversations_history(&request).await?;
-
-    let mut messages: Vec<MessageInfo> = response
-        .messages
+    let mut messages: Vec<MessageInfo> = HistoryMessage::history(&session, &request)
+        .await?
         .into_iter()
-        .map(|m| {
-            let ts_float: f64 = m.origin.ts.0.parse().unwrap_or(0.0);
-            let timestamp = DateTime::from_timestamp(ts_float as i64, 0);
-
-            MessageInfo {
-                ts: m.origin.ts.0,
-                user: m.sender.user.map(|u| u.0),
-                text: m.content.text.unwrap_or_default(),
-                timestamp,
-                thread_ts: m.origin.thread_ts.map(|t| t.0),
-                reply_count: m.parent.reply_count.map(|c| c as u64),
-                latest_reply: m.parent.latest_reply.map(|t| t.0),
-                username: None,
-                real_name: None,
-            }
-        })
+        .map(MessageInfo::from)
         .collect();
 
     if enrich {

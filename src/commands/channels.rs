@@ -1,3 +1,4 @@
+use crate::attachments::{Attachment, HistoryMessage, Pin, WithAttachments};
 use crate::client::Client;
 use crate::error::Result;
 use crate::output::{HumanReadable, Output};
@@ -59,6 +60,8 @@ pub struct MessageInfo {
     pub ts: String,
     pub user: Option<String>,
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub timestamp: Option<DateTime<Utc>>,
     pub thread_ts: Option<String>,
     pub reply_count: Option<u64>,
@@ -67,6 +70,27 @@ pub struct MessageInfo {
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub real_name: Option<String>,
+}
+
+impl From<HistoryMessage> for MessageInfo {
+    fn from(m: HistoryMessage) -> Self {
+        let attachments = m.attachments.unwrap_or_default();
+        let m = m.message;
+        let ts_float: f64 = m.origin.ts.0.parse().unwrap_or(0.0);
+
+        Self {
+            ts: m.origin.ts.0,
+            user: m.sender.user.map(|u| u.0),
+            text: m.content.text.unwrap_or_default(),
+            attachments,
+            timestamp: DateTime::from_timestamp(ts_float as i64, 0),
+            thread_ts: m.origin.thread_ts.map(|t| t.0),
+            reply_count: m.parent.reply_count.map(|c| c as u64),
+            latest_reply: m.parent.latest_reply.map(|t| t.0),
+            username: None,
+            real_name: None,
+        }
+    }
 }
 
 impl HumanReadable for MessageInfo {
@@ -101,7 +125,10 @@ impl HumanReadable for MessageInfo {
             thread_info,
             reply_info
         );
-        println!("  {}", self.text);
+        println!(
+            "  {}",
+            Attachment::message_body(&self.text, &self.attachments)
+        );
         println!();
     }
 }
@@ -124,6 +151,8 @@ pub struct PinnedMessage {
     pub channel: String,
     pub ts: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub pinned_by: Option<String>,
     pub pinned_at: Option<DateTime<Utc>>,
 }
@@ -138,8 +167,9 @@ impl HumanReadable for PinnedMessage {
 
         println!("pinned by {} {}", pinned_by.green(), pinned_at.dimmed());
         println!("  ts: {}", self.ts.dimmed());
-        if !self.text.is_empty() {
-            println!("  {}", self.text);
+        let body = Attachment::message_body(&self.text, &self.attachments);
+        if !body.is_empty() {
+            println!("  {}", body);
         }
         println!();
     }
@@ -226,27 +256,10 @@ pub async fn history(
         request = request.with_latest(SlackTs::new(ts));
     }
 
-    let response = session.conversations_history(&request).await?;
-
-    let mut messages: Vec<MessageInfo> = response
-        .messages
+    let mut messages: Vec<MessageInfo> = HistoryMessage::history(&session, &request)
+        .await?
         .into_iter()
-        .map(|m| {
-            let ts_float: f64 = m.origin.ts.0.parse().unwrap_or(0.0);
-            let timestamp = DateTime::from_timestamp(ts_float as i64, 0);
-
-            MessageInfo {
-                ts: m.origin.ts.0,
-                user: m.sender.user.map(|u| u.0),
-                text: m.content.text.unwrap_or_default(),
-                timestamp,
-                thread_ts: m.origin.thread_ts.map(|t| t.0),
-                reply_count: m.parent.reply_count.map(|c| c as u64),
-                latest_reply: m.parent.latest_reply.map(|t| t.0),
-                username: None,
-                real_name: None,
-            }
-        })
+        .map(MessageInfo::from)
         .collect();
 
     if enrich {
@@ -338,20 +351,21 @@ pub async fn pins(client: &Client, output: &Output, channel: &str) -> Result<()>
     let session = client.session();
     let channel_id = client.resolve_channel(channel).await?;
 
-    let request = SlackApiPinsListRequest::new(channel_id);
-    let response = session.pins_list(&request).await?;
-
-    let pinned: Vec<PinnedMessage> = response
-        .items
+    let pinned: Vec<PinnedMessage> = Pin::list(&session, &channel_id)
+        .await?
         .into_iter()
         .filter_map(|item| {
-            let msg = item.message?;
+            let WithAttachments {
+                attachments,
+                message: msg,
+            } = item.message?;
             let pinned_at = DateTime::from_timestamp(item.created.0.timestamp(), 0);
 
             Some(PinnedMessage {
                 channel: channel.to_string(),
                 ts: msg.origin.ts.0,
                 text: msg.content.text.unwrap_or_default(),
+                attachments: attachments.unwrap_or_default(),
                 pinned_by: Some(item.created_by.0),
                 pinned_at,
             })
@@ -392,7 +406,8 @@ pub async fn leave(client: &Client, output: &Output, channel: &str) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use slack_morphism::prelude::*;
+    use super::*;
+    use crate::attachments::MessagesResponse;
 
     /// A `conversations.history` payload that holds a message subtype slack-morphism
     /// does not name must still deserialize. The whole channel is unreadable otherwise.
@@ -408,7 +423,7 @@ mod tests {
             "has_more": false
         }"#;
 
-        let response: SlackApiConversationsHistoryResponse =
+        let response: MessagesResponse =
             serde_json::from_str(payload).expect("unknown subtypes must not fail the whole batch");
 
         assert_eq!(response.messages.len(), 3);
@@ -434,9 +449,32 @@ mod tests {
             "has_more": false
         }"#;
 
-        let response: SlackApiConversationsHistoryResponse =
+        let response: MessagesResponse =
             serde_json::from_str(payload).expect("a table block must not fail the whole batch");
 
         assert_eq!(response.messages.len(), 1);
+    }
+
+    #[test]
+    fn message_json_has_attachments_only_when_there_are_some() {
+        let response: MessagesResponse = serde_json::from_str(
+            r#"{"messages": [
+                {"ts": "1786101111.549469", "text": "", "attachments": [{"title": "Disk almost full"}]},
+                {"ts": "1786101112.000100", "text": "plain"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let json: Vec<_> = response
+            .messages
+            .into_iter()
+            .map(|m| serde_json::to_value(MessageInfo::from(m)).unwrap())
+            .collect();
+
+        assert_eq!(
+            json[0]["attachments"],
+            serde_json::json!([{"title": "Disk almost full"}])
+        );
+        assert!(json[1].get("attachments").is_none());
     }
 }

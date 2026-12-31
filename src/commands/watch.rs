@@ -1,3 +1,4 @@
+use crate::attachments::{Attachment, HistoryMessage};
 use crate::client::HyperConnector;
 use crate::error::{Result, SlackCliError};
 use chrono::{DateTime, Utc};
@@ -70,6 +71,8 @@ pub struct WatchEvent {
     pub user_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_ts: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,7 +101,73 @@ struct WatchState {
 struct NameCache {
     users: HashMap<String, String>,
     channels: HashMap<String, String>,
-    messages: HashMap<(String, String), Option<String>>,
+    messages: HashMap<(String, String), MessageBody>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct MessageBody {
+    text: Option<String>,
+    attachments: Vec<Attachment>,
+}
+
+impl MessageBody {
+    /// For message_changed, the content lives in the nested `message` field.
+    fn from_event(msg: &SlackMessageEvent) -> Self {
+        let contents = [
+            msg.message.as_ref().and_then(|m| m.content.as_ref()),
+            msg.content.as_ref(),
+        ];
+        let mut contents = contents.into_iter().flatten();
+        Self {
+            text: contents.clone().find_map(|c| c.text.clone()),
+            attachments: contents
+                .find_map(|c| c.attachments.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(Attachment::from)
+                .collect(),
+        }
+    }
+
+    async fn fetch(
+        session: &SlackClientSession<'_, HyperConnector>,
+        channel: &str,
+        ts: &str,
+    ) -> Self {
+        let req = SlackApiConversationsHistoryRequest::new()
+            .with_channel(SlackChannelId::new(channel.to_string()))
+            .with_latest(SlackTs::new(ts.to_string()))
+            .with_oldest(SlackTs::new(ts.to_string()))
+            .with_inclusive(true)
+            .with_limit(1);
+        HistoryMessage::history(session, &req)
+            .await
+            .ok()
+            .and_then(|messages| messages.into_iter().next())
+            .map(|m| Self {
+                text: m.message.content.text,
+                attachments: m.attachments.unwrap_or_default(),
+            })
+            .unwrap_or_default()
+    }
+
+    async fn cached(
+        cache: &RwLock<NameCache>,
+        session: &SlackClientSession<'_, HyperConnector>,
+        channel: &str,
+        ts: &str,
+    ) -> Self {
+        let key = (channel.to_string(), ts.to_string());
+        {
+            let c = cache.read().await;
+            if let Some(body) = c.messages.get(&key) {
+                return body.clone();
+            }
+        }
+        let body = Self::fetch(session, channel, ts).await;
+        cache.write().await.messages.insert(key, body.clone());
+        body
+    }
 }
 
 async fn resolve_user_name(
@@ -296,9 +365,9 @@ async fn normalize_reaction(
     } else {
         None
     };
-    let text = match (&channel, &item_ts) {
-        (Some(ch), Some(its)) => cached_message_text(cache, session, ch, its).await,
-        _ => None,
+    let body = match (&channel, &item_ts) {
+        (Some(ch), Some(its)) => MessageBody::cached(cache, session, ch, its).await,
+        _ => MessageBody::default(),
     };
     WatchEvent {
         ts,
@@ -307,7 +376,8 @@ async fn normalize_reaction(
         channel_name,
         user: Some(user_id.clone()),
         user_name: resolve_user_name(cache, session, &user_id).await,
-        text,
+        text: body.text,
+        attachments: body.attachments,
         emoji: Some(reaction.0.clone()),
         item_ts,
         ..Default::default()
@@ -346,13 +416,7 @@ async fn normalize_event(
                 None
             };
 
-            // For message_changed, text lives in the nested `message` field
-            let text = msg
-                .message
-                .as_ref()
-                .and_then(|m| m.content.as_ref())
-                .and_then(|c| c.text.clone())
-                .or_else(|| msg.content.as_ref().and_then(|c| c.text.clone()));
+            let body = MessageBody::from_event(msg);
 
             Some(WatchEvent {
                 ts,
@@ -361,7 +425,8 @@ async fn normalize_event(
                 channel_name,
                 user: user_id,
                 user_name,
-                text,
+                text: body.text,
+                attachments: body.attachments,
                 thread_ts: msg.origin.thread_ts.as_ref().map(slack_ts_to_string),
                 subtype: msg.subtype.as_ref().and_then(|s| {
                     serde_json::to_value(s)
@@ -561,43 +626,6 @@ async fn normalize_event(
             ..Default::default()
         }),
     }
-}
-
-async fn fetch_message_text(
-    session: &SlackClientSession<'_, HyperConnector>,
-    channel: &str,
-    ts: &str,
-) -> Option<String> {
-    let req = SlackApiConversationsHistoryRequest::new()
-        .with_channel(SlackChannelId::new(channel.to_string()))
-        .with_latest(SlackTs::new(ts.to_string()))
-        .with_oldest(SlackTs::new(ts.to_string()))
-        .with_inclusive(true)
-        .with_limit(1);
-    session
-        .conversations_history(&req)
-        .await
-        .ok()
-        .and_then(|resp| resp.messages.into_iter().next())
-        .and_then(|msg| msg.content.text)
-}
-
-async fn cached_message_text(
-    cache: &RwLock<NameCache>,
-    session: &SlackClientSession<'_, HyperConnector>,
-    channel: &str,
-    ts: &str,
-) -> Option<String> {
-    let key = (channel.to_string(), ts.to_string());
-    {
-        let c = cache.read().await;
-        if let Some(text) = c.messages.get(&key) {
-            return text.clone();
-        }
-    }
-    let text = fetch_message_text(session, channel, ts).await;
-    cache.write().await.messages.insert(key, text.clone());
-    text
 }
 
 fn extract_reaction_item(item: &SlackReactionsItem) -> (Option<String>, Option<String>) {
@@ -811,4 +839,50 @@ pub async fn listen(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn body(event: serde_json::Value) -> MessageBody {
+        MessageBody::from_event(&serde_json::from_value(event).unwrap())
+    }
+
+    #[test]
+    fn message_event_keeps_attachments() {
+        let body = body(json!({
+            "ts": "1786101111.549469",
+            "channel": "C000000001",
+            "text": "",
+            "attachments": [{"title": "Disk almost full", "text": "95%"}]
+        }));
+
+        assert_eq!(body.text.as_deref(), Some(""));
+        assert_eq!(
+            body.attachments[0].title.as_deref(),
+            Some("Disk almost full")
+        );
+    }
+
+    #[test]
+    fn changed_message_event_reads_the_nested_message() {
+        let body = body(json!({
+            "ts": "1786101112.000100",
+            "channel": "C000000001",
+            "subtype": "message_changed",
+            "message": {
+                "ts": "1786101111.549469",
+                "text": "edited",
+                "attachments": [{"title": "Disk is fine again"}]
+            }
+        }));
+
+        assert_eq!(body.text.as_deref(), Some("edited"));
+        assert_eq!(
+            body.attachments[0].title.as_deref(),
+            Some("Disk is fine again")
+        );
+    }
 }

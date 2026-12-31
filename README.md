@@ -171,6 +171,8 @@ ID formats:
 - `--json --pretty`: Pretty-printed JSON
 - `-q, --quiet`: Suppress status messages
 
+Messages with attachments have them in `attachments`: `title`, `title_link`, `pretext`, `text`, `fallback`, `color` and `fields`. `watch` leaves out `title_link` and `pretext` for new messages.
+
 ## Token Setup
 
 The easiest way to create a token:
